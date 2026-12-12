@@ -10,6 +10,7 @@ import signal
 import socket
 import ssl
 import time
+from urllib.parse import urlsplit
 import uuid
 import wave
 from typing import Any, Dict, List, Optional, Tuple
@@ -29,6 +30,7 @@ LOGGER = getattr(decky, "logger", None) or logging.getLogger("decky-game-guide")
 
 MAX_RECORD_SECONDS = 60
 AGY_QUERY_TIMEOUT = 120
+GOOGLE_LOGIN_TIMEOUT = 600
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 GEMINI_TTS_MODELS = [
     "gemini-3.8-flash-lite-tts",
@@ -96,6 +98,44 @@ class SettingsStore:
             json.dump(clean, f, indent=2, sort_keys=True)
         os.replace(tmp_path, self.path)
         return clean
+
+    def save_tts_key(self, key: str) -> bool:
+        if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{16,256}", key):
+            return False
+        tmp_path = os.path.join(self.settings_dir, f".api_key.{uuid.uuid4().hex}.tmp")
+        try:
+            os.makedirs(self.settings_dir, exist_ok=True)
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="ascii") as f:
+                f.write(key)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, os.path.join(self.settings_dir, "api_key.txt"))
+            return True
+        except OSError:
+            return False
+        finally:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _google_authorization_url(text: str) -> str:
+    """Accept only the browser authorization endpoint, never a redirect or arbitrary URL."""
+    for candidate in re.findall(r"https://[^\s<>\"']+", text):
+        candidate = candidate.rstrip(".,);]")
+        try:
+            parts = urlsplit(candidate)
+            if (parts.scheme == "https" and parts.hostname == "accounts.google.com"
+                    and parts.port in (None, 443) and not parts.username
+                    and not parts.password and parts.path.startswith("/o/oauth2/")
+                    and parts.query and not parts.fragment):
+                return candidate
+        except ValueError:
+            pass
+    return ""
 
 
 def _get_deck_user_info() -> Tuple[str, int, int, str]:
@@ -329,6 +369,14 @@ class Plugin:
     _tts_task: Optional[asyncio.Task]
     _tts_wav_path: Optional[str]
 
+    # OAuth code and CLI output stay in one short-lived process, never on disk.
+    _login_proc: Optional[asyncio.subprocess.Process]
+    _login_task: Optional[asyncio.Task]
+    _login_lock: asyncio.Lock
+    _login_phase: str
+    _login_url: str
+    _login_message: str
+
     def _init_runtime_state(self) -> None:
         settings_dir = getattr(decky, "DECKY_PLUGIN_SETTINGS_DIR", "/tmp/decky-game-guide-settings")
         self.store = SettingsStore(settings_dir)
@@ -368,11 +416,19 @@ class Plugin:
         self._tts_task = None
         self._tts_wav_path = None
 
+        self._login_proc = None
+        self._login_task = None
+        self._login_lock = asyncio.Lock()
+        self._login_phase = "idle"
+        self._login_url = ""
+        self._login_message = ""
+
     async def _main(self) -> None:
         self._init_runtime_state()
         LOGGER.info("Deck Guide AI v2 (Antigravity CLI) initialized; agy=%s", _find_agy_binary() or "MISSING")
 
     async def _unload(self) -> None:
+        await self.cancel_google_login()
         await self._abort_tts()
         await self._abort_query_process()
         await self._abort_recording_process()
@@ -383,6 +439,159 @@ class Plugin:
         except OSError:
             pass
         LOGGER.info("Deck Guide AI v2 unloaded")
+
+    def _login_snapshot(self) -> Dict[str, str]:
+        result = {"phase": self._login_phase}
+        if self._login_phase == "waiting" and self._login_url:
+            result["url"] = self._login_url
+        if self._login_message:
+            result["message"] = self._login_message
+        return result
+
+    async def _terminate_login_proc(self, proc: asyncio.subprocess.Process) -> None:
+        if proc.returncode is not None:
+            return
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=2)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.wait()
+
+    async def _stop_login_process(self) -> None:
+        proc = self._login_proc
+        self._login_proc = None
+        task = self._login_task
+        self._login_task = None
+        if task is not None and task is not asyncio.current_task() and not task.done():
+            task.cancel()
+        if proc is not None:
+            await self._terminate_login_proc(proc)
+        if task is not None and task is not asyncio.current_task():
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    async def _watch_google_login(self, proc: asyncio.subprocess.Process) -> None:
+        deadline = asyncio.get_running_loop().time() + GOOGLE_LOGIN_TIMEOUT
+        try:
+            assert proc.stdout is not None
+            while True:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError
+                line = await asyncio.wait_for(proc.stdout.readline(), timeout=remaining)
+                if not line:
+                    break
+                if self._login_phase == "starting":
+                    url = _google_authorization_url(line.decode("utf-8", errors="replace"))
+                    if url:
+                        self._login_url = url
+                        self._login_phase = "waiting"
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            await asyncio.wait_for(proc.wait(), timeout=remaining)
+            self._login_url = ""
+            if proc.returncode == 0:
+                self._login_phase = "done"
+                self._login_message = "Google 登录已完成"
+            else:
+                self._login_phase = "error"
+                self._login_message = "Google 登录失败，请重试"
+        except asyncio.TimeoutError:
+            self._login_phase = "error"
+            self._login_url = ""
+            self._login_message = "登录已过期，请重试"
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self._login_phase = "error"
+            self._login_url = ""
+            self._login_message = "Google 登录失败，请重试"
+            LOGGER.exception("agy login process failed")
+        finally:
+            if self._login_proc is proc:
+                self._login_proc = None
+                await self._terminate_login_proc(proc)
+
+    async def start_google_login(self) -> Dict[str, str]:
+        async with self._login_lock:
+            if self._login_phase in ("starting", "waiting", "working"):
+                return self._login_snapshot()
+            await self._stop_login_process()
+            self._login_url = ""
+            self._login_message = ""
+            agy_bin = _find_agy_binary()
+            if not agy_bin:
+                self._login_phase = "error"
+                self._login_message = "未找到 Antigravity CLI"
+                return self._login_snapshot()
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    agy_bin, "acp", "--login",
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                    limit=64 * 1024,
+                    **_deck_subprocess_kwargs(),
+                )
+            except (OSError, ValueError):
+                self._login_phase = "error"
+                self._login_message = "无法启动 Google 登录"
+                return self._login_snapshot()
+            self._login_proc = proc
+            self._login_phase = "starting"
+            self._login_task = asyncio.create_task(self._watch_google_login(proc))
+            return self._login_snapshot()
+
+    async def google_login_status(self) -> Dict[str, str]:
+        return self._login_snapshot()
+
+    async def submit_google_code(self, code: str) -> Dict[str, str]:
+        async with self._login_lock:
+            if self._login_phase != "waiting" or self._login_proc is None:
+                return self._login_snapshot()
+            if not isinstance(code, str) or not re.fullmatch(r"[!-~]{1,2048}", code):
+                result = self._login_snapshot()
+                result["message"] = "授权码格式无效"
+                return result
+            proc = self._login_proc
+            if proc.stdin is None:
+                self._login_phase = "error"
+                self._login_url = ""
+                self._login_message = "登录进程不可用，请重试"
+                await self._stop_login_process()
+                return self._login_snapshot()
+            self._login_phase = "working"
+            self._login_url = ""
+            try:
+                proc.stdin.write((code + "\n").encode("ascii"))
+                await asyncio.wait_for(proc.stdin.drain(), timeout=3)
+                proc.stdin.close()
+            except (OSError, BrokenPipeError, asyncio.TimeoutError):
+                self._login_phase = "error"
+                self._login_message = "授权码提交失败，请重试"
+                await self._stop_login_process()
+            return self._login_snapshot()
+
+    async def cancel_google_login(self) -> Dict[str, str]:
+        async with self._login_lock:
+            await self._stop_login_process()
+            self._login_phase = "idle"
+            self._login_url = ""
+            self._login_message = ""
+            return self._login_snapshot()
+
+    async def save_tts_key(self, key: str) -> Dict[str, bool]:
+        return {"ok": self.store.save_tts_key(key)}
 
     def _safe_remove(self, path: Optional[str]) -> None:
         if path and os.path.exists(path):

@@ -505,6 +505,117 @@ function notifyStateChanged(nextState) {
   });
 }
 
+const startGoogleLogin = callable("start_google_login");
+const googleLoginStatus = callable("google_login_status");
+const submitGoogleCode = callable("submit_google_code");
+const cancelGoogleLogin = callable("cancel_google_login");
+const saveTtsKey = callable("save_tts_key");
+
+function AccountSetup({ settings, refresh }) {
+  const [login, setLogin] = SP_REACT.useState({ phase: "idle" });
+  const [code, setCode] = SP_REACT.useState("");
+  const [key, setKey] = SP_REACT.useState("");
+  const [editKey, setEditKey] = SP_REACT.useState(false);
+  const [notice, setNotice] = SP_REACT.useState("");
+  const [busy, setBusy] = SP_REACT.useState(false);
+  const pending = SP_REACT.useRef(false);
+  const generation = SP_REACT.useRef(0);
+  const active = ["starting", "waiting", "working"].includes(login.phase);
+
+  SP_REACT.useEffect(() => {
+    let mounted = true;
+    let timer;
+    async function poll() {
+      const current = generation.current;
+      try {
+        const status = await googleLoginStatus();
+        if (mounted && !pending.current && current === generation.current) setLogin(status);
+      } catch {
+        if (mounted && !pending.current) setNotice("无法读取登录状态，请重新打开设置。");
+      }
+      if (mounted && active) timer = window.setTimeout(poll, 900);
+    }
+    poll();
+    return () => { mounted = false; window.clearTimeout(timer); };
+  }, [active]);
+
+  async function act(action) {
+    if (pending.current) return;
+    pending.current = true;
+    generation.current += 1;
+    setBusy(true);
+    setNotice("");
+    try { await action(); }
+    catch { setNotice("操作未完成，请重试。"); }
+    finally { pending.current = false; setBusy(false); }
+  }
+
+  function openPage(url) {
+    try {
+      if (typeof window.SteamClient?.System?.OpenInSystemBrowser === "function") {
+        window.SteamClient.System.OpenInSystemBrowser(url);
+      } else if (typeof DFL.Navigation?.NavigateToExternalWeb === "function") {
+        DFL.Navigation.NavigateToExternalWeb(url);
+      } else if (!window.open(url, "_blank")) {
+        setNotice("浏览器未打开。请复制链接到浏览器。");
+      }
+    } catch { setNotice("浏览器未打开。请复制链接到浏览器。"); }
+  }
+
+  const row = (item) => h(DFL.PanelSectionRow, null, item);
+  const button = (label, onClick, disabled = false) => row(h(DFL.ButtonItem,
+    { layout: "below", onClick, disabled: disabled || busy }, label));
+  const input = (label, value, change) => row(h(DFL.TextField || "input", {
+    label, placeholder: label, "aria-label": label, type: "password", value,
+    autoComplete: "off", spellCheck: false, onChange: (e) => change(e.target.value),
+  }));
+  const link = login.url;
+  const progress = login.message || ({
+    starting: "正在生成本次登录的授权链接…",
+    waiting: "在浏览器中完成 Google 授权，再回到此处粘贴授权码。",
+    working: "正在确认授权码…",
+  })[login.phase];
+  return h(DFL.PanelSection, { title: "账号与授权" },
+    !settings.agy_available
+      ? button("安装 Antigravity CLI（官方说明）", () => openPage("https://antigravity.google/docs/getting-started/"))
+      : !active && button(login.phase === "done" ? "重新连接 Google 账号" : "连接 Google 账号", () => act(async () => {
+          setCode("");
+          setLogin(await startGoogleLogin());
+        })),
+    progress && row(h("div", { role: "status" }, progress)),
+    active && link && button("打开 Google 授权页面", () => openPage(link)),
+    active && link && button("复制授权链接", () => act(async () => {
+      try { await navigator.clipboard.writeText(link); }
+      catch { setNotice("请在下方文本框中手动复制链接。"); return; }
+      setNotice("已复制，可在常用浏览器中完成授权。");
+    })),
+    active && link && notice === "请在下方文本框中手动复制链接。" && row(h("input", {
+      value: link, readOnly: true, "aria-label": "授权链接", onFocus: (event) => event.target.select(),
+    })),
+    login.phase === "waiting" && input("粘贴一次性授权码", code, setCode),
+    login.phase === "waiting" && button("完成登录", () => act(async () => {
+      const reply = await submitGoogleCode(code.trim());
+      setCode("");
+      setLogin(reply);
+    }), !code.trim()),
+    active && button("取消登录", () => act(async () => {
+      setCode("");
+      setLogin(await cancelGoogleLogin());
+    })),
+    button(editKey ? "收起朗读密钥设置" : settings.tts_engine === "gemini-cloud-tts"
+      ? "更换朗读 API Key" : "配置朗读 API Key（可选）", () => { setEditKey(!editKey); setKey(""); }),
+    editKey && button("在 Google AI Studio 获取密钥", () => openPage("https://aistudio.google.com/apikey")),
+    editKey && input("粘贴 Gemini API Key", key, setKey),
+    editKey && button("保存朗读密钥", () => act(async () => {
+      const result = await saveTtsKey(key.trim());
+      if (!result?.ok) { setNotice("保存失败，请检查密钥格式和插件设置目录。"); return; }
+      setKey(""); setEditKey(false); await refresh();
+      setNotice("朗读密钥已保存。");
+    }), !key.trim()),
+    notice && row(h("div", { role: "status" }, notice))
+  );
+}
+
 function Content() {
   const [state, setState] = SP_REACT.useState(null);
   const [showSettings, setShowSettings] = SP_REACT.useState(false);
@@ -924,6 +1035,7 @@ function Content() {
               overflowY: "auto",
             },
           },
+          h(AccountSetup, { settings, refresh: async () => applyState(await getStateRpc()) }),
           h(
             DFL.PanelSection,
             { title: "设置" },
