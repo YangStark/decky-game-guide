@@ -1,0 +1,11 @@
+{
+  "name": "Deck Guide AI",
+  "author": "Deck Guide AI contributors",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": ["utility", "ai", "guide", "voice"],
+    "description": "Gamepad-first voice & screenshot game walkthrough assistant powered by Antigravity CLI (Gemini 4) with live streaming and web search.",
+    "image": ""
+  }
+}

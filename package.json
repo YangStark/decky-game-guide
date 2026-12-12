@@ -1,0 +1,8 @@
+{
+  "name": "decky-game-guide",
+  "version": "2.6.1",
+  "description": "Steam Deck Decky Loader voice & screenshot game guide plugin powered by Antigravity CLI (agy).",
+  "type": "module",
+  "private": true,
+  "license": "MIT"
+}
